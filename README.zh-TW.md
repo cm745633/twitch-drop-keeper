@@ -25,7 +25,7 @@
 ## 安裝
 
 1. 安裝 [Tampermonkey](https://www.tampermonkey.net/)。
-2. 打開 `twitch-drop-keeper.user.js`（原始檔），讓 Tampermonkey 安裝。
+2. 打開 [twitch-drop-keeper.user.js](https://github.com/cm745633/twitch-drop-keeper/raw/main/twitch-drop-keeper.user.js)，讓 Tampermonkey 安裝。
 3. 重新整理已經開著的 Twitch 分頁。
 
 沒有自動更新。要更新時，用同樣的方式安裝新檔。

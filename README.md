@@ -25,7 +25,7 @@ The script's own menu and messages follow Twitch's language: Chinese shows Tradi
 ## Install
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/).
-2. Open `twitch-drop-keeper.user.js` (the raw file) and let Tampermonkey install it.
+2. Open [twitch-drop-keeper.user.js](https://github.com/cm745633/twitch-drop-keeper/raw/main/twitch-drop-keeper.user.js) and let Tampermonkey install it.
 3. Reload any open Twitch tabs.
 
 There is no automatic update. To update, install the new file the same way.

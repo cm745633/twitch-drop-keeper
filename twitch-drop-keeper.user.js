@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Drop Keeper
 // @namespace    twitch-drop-keeper
-// @version      1.0.0
+// @version      1.1.0
 // @description  Keeps one Twitch tab mining drops in the background: claims them, switches channels when a stream ends or stalls, watches a list of games for new drop campaigns.
 // @match        https://www.twitch.tv/*
 // @match        https://twitch.tv/*
@@ -35,7 +35,7 @@
   const TOP = window === window.top;
   // Twitch's own iframes: do nothing. Only our hidden work iframes (window.name tdk-*) get the body.
   if (!TOP && !/^tdk-/.test(window.name || '')) return;
-  const V = '1.0.0';
+  const V = '1.1.0';
 
   // ---- bridge ----
   const EV = 'tdk' + Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
@@ -293,6 +293,21 @@ function BODY(BOOT) {
   const urlParam = k => new URLSearchParams(location.search).get(k);
   const slugify = s => String(s || '').toLowerCase().replace(/&/g, 'and').replace(/['’:]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
+  // does a campaign need an account link? (user 2026-11-28; plan T2 in chzzk-drop-keeper/計劃-對齊Twitch版.md) The Twitch
+  // Gaming badge campaigns have the Twitch home page as their link URL and isAccountConnected false: nothing to link there.
+  // Empty or the home page (twitch.tv / www.twitch.tv, path empty or "/") = no link needed; any other path or host = needed;
+  // an unreadable URL = not needed (never warn on data we cannot read). Pure: dev/test_link.js runs it.
+  // >>> linkneed
+  function linkNeeded(url) {
+    if (!url) return false;
+    let u; try { u = new URL(String(url)); } catch (e) { return false; }
+    return !(/^(www\.)?twitch\.tv$/i.test(u.hostname) && (u.pathname === '' || u.pathname === '/'));
+  }
+  // a link is needed and not made: only these are warned about and count as "nothing to mine". needLink missing (a catalog
+  // stored by an older body) is never counted
+  const mustLink = c => !!c && c.connected === false && c.needLink === true;
+  // <<< linkneed
+
   // ================= work iframes (scan / hop) =================
   if (ROLE !== 'top') {
     installHooks();
@@ -307,8 +322,13 @@ function BODY(BOOT) {
       if (ROLE === 'hop' && g.op === 'DirectoryPage_Game') { post('directory', g.body); post('done', null); }
       // campaign catalog (plan 12.2): the list of all campaigns, and the details (channel list) of entries the parent opens
       if (ROLE === 'camps' && g.op === 'ViewerDropsDashboard') {
-        const cs = (((g.body || {}).data || {}).currentUser || {}).dropCampaigns || [];
-        post('dash', cs.map(c => ({ id: c.id, name: c.name, owner: c.owner && c.owner.name, game: c.game ? { id: c.game.id, name: c.game.displayName } : null, status: c.status, endAt: c.endAt, connected: c.self ? c.self.isAccountConnected : null, watch: (c.timeBasedDrops || []).some(t => t.requiredMinutesWatched > 0 && !t.requiredSubs) })));
+        const b = g.body || {}, cu = (b.data || {}).currentUser, dc = cu && cu.dropCampaigns, cs = dc || [];
+        // what came back when the list is empty (2026-12-12: 0 campaigns every time since 11-29, and iframe logs never reach
+        // the server, so a gql error here was invisible)
+        const shape = { n: cs.length, errors: b.errors ? N.str(b.errors).slice(0, 300) : null, dataKeys: b.data ? Object.keys(b.data).slice(0, 6) : null,
+          cuKeys: cu ? Object.keys(cu).slice(0, 8) : (cu === null ? 'null' : null), dc: dc === null ? 'null' : Array.isArray(dc) ? 'array' : typeof dc, size: N.str(b).length };
+        post('dash-shape', shape);
+        post('dash', cs.map(c => ({ id: c.id, name: c.name, owner: c.owner && c.owner.name, game: c.game ? { id: c.game.id, name: c.game.displayName } : null, status: c.status, endAt: c.endAt, connected: c.self ? c.self.isAccountConnected : null, needLink: linkNeeded(c.accountLinkURL), watch: (c.timeBasedDrops || []).some(t => t.requiredMinutesWatched > 0 && !t.requiredSubs) })));
       }
       if (ROLE === 'camps' && g.op === 'DropCampaignDetails') {
         const dc = ((((g.body || {}).data || {}).user) || {}).dropCampaign || {}, a = dc.allow || null;
@@ -443,9 +463,29 @@ function BODY(BOOT) {
   async function saveState() { await GM.set('tdk.state', S); }
   async function setHint(v) { try { v ? sessionStorage.setItem('tdk.mine', v) : sessionStorage.removeItem('tdk.mine'); } catch (e) { /* ignore */ } }
   // choice A (user 2026-11-26): a browser notification only for anomalies (text starts with "異常：") and for things the
-  // user must act on or just asked for (alert true); everything else only shows in the Tampermonkey menu (recent messages)
+  // user must act on or just asked for (alert true); everything else only shows in the Tampermonkey menu (recent messages).
+  // Since 2026-11-28 also (alert true): a new drops campaign the watcher found itself (seriesCheck), so in-game rewards
+  // with a claim deadline do not go unnoticed
+  // the same keyed notice at most once per 6 h, also across page loads (2026-12-12: a paused tab reloaded every 3 min and
+  // the in-page record started empty each time, so "paused in the background" popped 3 times). Pure: dev/test_notedupe.js
+  // >>> notedupe
+  const NOTE_TTL = 6 * 3600000;
+  const noteSeen = (map, key, at) => !!(map && map[key] && at - map[key] < NOTE_TTL);
+  // merge records (newest per key wins), drop the expired ones
+  function noteMerge(a, b, at) {
+    const m = {};
+    for (const src of [a || {}, b || {}]) for (const k of Object.keys(src)) if (at - src[k] < NOTE_TTL && !(m[k] >= src[k])) m[k] = src[k];
+    return m;
+  }
+  // <<< notedupe
   const notify = (text, key, alert, keep = true) => {
-    if (key) { if (live.notified[key] && now() - live.notified[key] < 6 * 3600000) return; live.notified[key] = now(); }
+    if (key) {
+      const at = now();
+      if (noteSeen(live.notified, key, at)) return;
+      live.notified = noteMerge(live.notified, { [key]: at }, at);
+      // written at once (no read first): a reload right after this call must still find it
+      GM.set('tdk.notified', live.notified).catch(e => logErr('notified', e));
+    }
     const loud = !!alert || isAnom(text);
     log('notify', { text, loud });
     if (loud) GM.notify('Twitch Drop Keeper', text).catch(e => logErr('notify', e));
@@ -472,9 +512,11 @@ function BODY(BOOT) {
     // not on a channel page: with a watch list, start parked and let the watch check pick the game (plan 12.2)
     if (!login && !settings.watch.length) { notify(t('請在 Twitch 頻道頁開始挖寶，或先在「看守清單」加入遊戲', 'Open a Twitch channel page to start mining, or add a game to the Watch list first'), null, true); return; }
     const token = now().toString(36) + Math.random().toString(36).slice(2, 7);
-    if (!(await takeLock(token))) { notify(t('開始失敗：另一個分頁搶到了挖寶鎖', 'Could not start: another tab took the mining lock'), null, true); return; }
+    // a background tab taking over lost the race to another one: nothing for the user to know
+    if (!(await takeLock(token))) { if (how === 'takeover' || how === 'auto-watch') { const l = await GM.get('tdk.lock', null); log('takeover-lost', { how, holder: l && l.tab }); return; } notify(t('開始失敗：另一個分頁搶到了挖寶鎖', 'Could not start: another tab took the mining lock'), null, true); return; }
     await loadState();
-    Object.assign(S, { mining: true, token, tab: tabId, channel: login || null, startedAt: now(), parked: !login, parkProbe: 0, parkCheckAt: 0, watchAt: 0, watchRetry: false, origin: null, pendingNav: null, how,
+    // seriesQuiet: started on a channel page = the user chose this channel, so its first campaign batch is only recorded
+    Object.assign(S, { mining: true, token, tab: tabId, channel: login || null, startedAt: now(), parked: !login, parkCheckAt: 0, watchAt: 0, watchRetry: false, origin: null, pendingNav: null, how, seriesQuiet: login || null,
       gameId: S.gameId || null, gameName: S.gameName || null, slug: S.slug || null, hops: S.hops || [], fails: S.fails || {}, failStreak: 0, capPauseUntil: 0, capHours: 0, noHop: false, accrued: 0,
       // a fresh start verifies from now: leftovers from the last run made it fail 15 s after start (2026-11-25)
       verifyPending: true, landedAt: now(), lastProgSeen: 0, offlineAt: 0, lastClaimAt: 0 });
@@ -487,8 +529,9 @@ function BODY(BOOT) {
   }
   async function stopMining(reason, userStop) {
     log('stop', { reason, userStop: !!userStop });
-    if (S.muteRun && S.muteRun === S.token) await tabMute(false, 'stop');
-    S.mining = false; S.parked = false; S.pendingNav = null; S.muteRun = null; await saveState(); alive(false);
+    // only this tab stops itself (menu, dev, or its own tick); the loader lifts only a mute an extension set, never the user's
+    await tabMute(false, 'stop');
+    S.mining = false; S.parked = false; S.pendingNav = null; delete S.muteRun; await saveState(); alive(false);
     const l = await GM.get('tdk.lock', null); if (l && l.tab === tabId) await GM.del('tdk.lock');
     await setHint(null); miner = false;
     const anom = /上限|switch limit/i.test(reason || ''); notify(t((anom ? '異常：' : '') + '停止挖寶' + (reason ? '：' + reason : ''), (anom ? 'Problem: ' : '') + 'Mining stopped' + (reason ? ': ' + reason : '')), null, true); // always: the user asked, or must know mining stopped
@@ -504,7 +547,8 @@ function BODY(BOOT) {
     // mining moved to another tab (menu start there): stop this one playing on (review 2026-11-25)
     if (reason === 'lock-lost') { const v = mainVideo(); if (v && !v.paused) v.pause(); await tabMute(false, 'lock-lost'); }
   }
-  // tab mute (user 2026-11-25): once per mining run, so a user who unmutes the tab to listen is not muted again on every hop
+  // tab mute: on every landing (user 2026-11-28, replacing 11-25's "once per mining run"): a hop or reload while mining,
+  // a raid carrying us, the user switching to a channel that qualifies. A user who unmutes is muted again on the next landing.
   async function tabMute(on, why) {
     try { const r = await GM.audio(on); log('tab-mute', Object.assign({ on, why }, r)); return r; }
     catch (e) { log('tab-mute-failed', { on, why, err: String(e).slice(0, 100) }); return null; }
@@ -568,8 +612,10 @@ function BODY(BOOT) {
     if (first.status !== 'ok') return;
     live.scanTimeouts = 0;
     const inv = first.data.inventory; if (inv) { live.inv = inv; live.invAt = now(); }
-    log('scan', { reason, ms: first.ms, claimable: claimable(inv) });
     trackProgress(inv);
+    // invMin: the target game's watched minutes from the inventory, a progress number that does not need drop-progress events
+    // (2026-12-12: muted playback sent no events at all, and the inventory number was not in the log)
+    log('scan', { reason, ms: first.ms, claimable: claimable(inv), invMin: S.invMin == null ? null : S.invMin });
     if (claimable(inv)) {
       const r = await runJob('scan', '/drops/inventory', { claim: true });
       r.claims.forEach(c => {
@@ -623,6 +669,58 @@ function BODY(BOOT) {
     return { done: true, why: 'all-claimed', n: mine.length, ids: mine.map(c => c.id).filter(Boolean) };
   }
 
+  // ---------- new campaign notice (user 2026-11-28; handoff/交接-新活動通知.md section 4) ----------
+  // Two lines (user 2026-11-28): the daily reset is not announced; the watcher finding something new is, once per campaign.
+  // A daily campaign (48 h or shorter) gets a new id and new numbers in the name every day ("Dragonfire 13 - #3/7" ->
+  // "#4/7"): it continues a daily line (game id + name without digits) seen in the last 3 days. Every other campaign id not
+  // handled yet is new (weekly series: once per week). The block between the markers is pure: dev/test_series.js runs it.
+  // >>> series
+  const SERIES_TTL = 3 * 86400000, DAILY_MAX = 48 * 3600000;
+  const seriesKey = (gameId, name) => gameId + '|' + String(name || '').replace(/[0-9]+/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+  // start or end missing: not daily (rather one notification too many)
+  const isDaily = c => { const s = Date.parse(c.startAt), e = Date.parse(c.endAt); return s > 0 && e > 0 && e - s <= DAILY_MAX; };
+  // rec: S.series = {keys: {daily line key: last seen}, ids: {campaign id: kept until (the later of its end and last seen, + 3 days)}},
+  // null before the first run. seen: [{id, name, game, startAt, endAt}] this batch. quiet: the user chose this channel.
+  // -> {rec: the new record, fresh: campaigns to announce, verdicts: one per campaign id not handled before}
+  function seriesStep(rec, seen, at, quiet) {
+    const keep = (m, ok) => { const o = {}; Object.keys(m || {}).forEach(k => { if (ok(m[k])) o[k] = m[k]; }); return o; };
+    const keys = keep(rec && rec.keys, x => at - x <= SERIES_TTL), ids = keep(rec && rec.ids, x => at <= x), known = Object.assign({}, keys);
+    const fresh = [], verdicts = [];
+    seen.forEach(c => {
+      const key = seriesKey(c.game, c.name), daily = isDaily(c);
+      if (!ids[c.id]) {
+        const v = daily && known[key] ? 'cont' : !rec ? 'first' : quiet ? 'manual' : 'new';
+        verdicts.push({ id: c.id, name: c.name, game: c.game, key, daily, v });
+        if (v === 'new') fresh.push(c);
+      }
+      if (daily) keys[key] = at;
+      // still listed after its end (the claim deadline is later): kept, so it is not announced again on every batch
+      const end = Date.parse(c.endAt);
+      ids[c.id] = Math.max(end > 0 ? end : 0, at) + SERIES_TTL;
+    });
+    return { rec: { keys, ids }, fresh, verdicts };
+  }
+  // several new campaigns seen at once make one notification
+  const seriesText = (t, gameName, fresh) => {
+    const zh = fresh.map(c => '「' + c.name + '」').join(''), en = fresh.map(c => '"' + c.name + '"').join(', ');
+    return t('看守開始掛新的掉寶活動：' + gameName + ' ' + zh + '。遊戲內的獎勵記得在期限內領', 'The watcher started a new drops campaign: ' + gameName + ' ' + en + '. Remember to claim the in-game rewards before they expire');
+  };
+  // <<< series
+  // what we look at: the target game's campaigns with rewards left, on the channel this tab mines (the account's inventory
+  // would also show what the user watches in other tabs). Once per DropChannelCampaignsProgress response.
+  async function seriesCheck(login) {
+    const cp = live.chanProg;
+    if (!S.gameId || !cp || cp.login !== login || cp.at === live.seriesAt) return;
+    live.seriesAt = cp.at;
+    const seen = cp.list.filter(c => c && c.id && c.game && c.game.id === S.gameId && (c.rewardGroups || []).some(g => !(g.self && g.self.status === 'CLAIMED')))
+      .map(c => ({ id: c.id, name: String(c.name || ''), game: c.game.id, startAt: c.startAt, endAt: c.endAt }));
+    if (!seen.length) return; // nothing to judge: the "user chose this channel" mark waits for a batch
+    const r = seriesStep(S.series || null, seen, now(), S.seriesQuiet === login);
+    S.series = r.rec; S.seriesQuiet = null; await saveState(); // record before notifying
+    r.verdicts.forEach(v => log('series', v));
+    if (r.fresh.length) notify(seriesText(t, S.gameName || cp.list.find(c => c.game && c.game.id === S.gameId).game.name, r.fresh), null, true);
+  }
+
   // ---------- channel hop ----------
   function hopsLastHour() { S.hops = (S.hops || []).filter(t => now() - t < 3600000); return S.hops.length; }
   async function hop(reason) {
@@ -648,44 +746,71 @@ function BODY(BOOT) {
       .map(n => ({ login: n.broadcaster.login.toLowerCase(), id: String(n.broadcaster.id), viewers: n.viewersCount || 0 })).sort((a, b) => b.viewers - a.viewers);
     const cands = pickCands(S.gameId, all).filter(c => c.login !== S.channel);
     if (!cands.length) {
-      // no stream with drops left for this game = this game is finished for now (plan 12.1-3): next list game / the interrupted run
-      log('no-candidate', { reason });
+      // no other stream with drops for this game (plan 12.1-3): next list game / the interrupted run
+      const here = all.some(c => c.login === S.channel);
+      log('no-candidate', { reason, here });
       if ((settings.watch.length || S.origin) && await nextAfterDone('no-streams')) return;
-      S.waitCand = now(); await saveState(); notify(t('找不到可以換的頻道，15 分鐘後再找', 'No channel to switch to, will look again in 15 minutes'), 'nocand'); return;
+      // stalled or not verified yet, but this channel still streams the game with drops: stay (the stall check comes back in 20 min)
+      if (here && (reason === 'stall' || reason === 'verify-failed')) return;
+      // streams ended or the campaign expired: this game is finished for now
+      return parkNow({ why: 'no-streams', reason });
     }
     const to = cands[0];
     log('hop', { reason, from: S.channel, to: to.login, viewers: to.viewers, cands: cands.length });
     notify(t('換台：' + to.login + '（' + reason + '）', 'Switched to ' + to.login + ' (' + reason + ')'));
     await hopToLogin(to.login, reason);
   }
-  // park probe target: the game's directory filtered to drops; the last channel if it is listed, else the biggest one;
-  // null = no live stream has drops for the game right now; directory unreadable -> the last channel (old behaviour)
-  async function probeTarget() {
-    if (!S.slug) return S.channel || null;
-    const r = await runJob('hop', '/directory/category/' + S.slug + '?filter=drops', {});
-    const game = r && r.data && r.data.directory && r.data.directory.data && r.data.directory.data.game;
-    if (!game) { log('probe-no-dir', { status: r && r.status }); return S.channel || null; }
-    const live_ = ((game.streams && game.streams.edges) || []).map(e => e.node).filter(n => n && n.broadcaster && n.type === 'live' && (!n.game || n.game.id === S.gameId))
-      .map(n => ({ login: n.broadcaster.login.toLowerCase(), viewers: n.viewersCount || 0 })).sort((a, b) => b.viewers - a.viewers);
-    if (live_.some(c => c.login === S.channel)) return S.channel;
-    return live_.length ? live_[0].login : null;
+  // nothing left to mine for now (all claimed, or no stream with drops: streams ended or the campaign expired): park.
+  // Parked, only the watch list is watched (user 2026-11-26: a test game removed from the list kept pulling the parked tab
+  // back), so a game off the list is let go here, and the message says how to keep it.
+  async function parkNow(g) {
+    S.parked = true; S.parkCheckAt = now(); S.watchAt = now(); S.seriesQuiet = null; await saveState();
+    log('park', g);
+    const name = S.gameName || t('目標遊戲', 'the target game'), off = watchRank(S.gameId) === Infinity;
+    const msg = g.why === 'unlinked'
+      ? t(name + ' 的掉寶活動沒有連結遊戲帳號，不挖，停在庫存頁', name + '\'s drops campaigns are not linked to your game account; not mining, parked on the Inventory page')
+      : g.why === 'no-streams'
+      ? t(name + ' 沒有帶掉寶的直播了（直播結束或活動到期），停在庫存頁', 'No live stream has drops for ' + name + ' any more (streams ended or the campaign expired), parked on the Inventory page')
+      : t(name + ' 的掉寶都領完了，停在庫存頁', 'All drops for ' + name + ' are claimed, parked on the Inventory page');
+    notify(msg + (off ? t('。想在它有新掉寶時自動回來，就從「看守清單…」把它加進去', '. To come back when it has drops again, add it from "Watch list…"') : ''));
+    await flush();
+    location.assign('/drops/inventory');
   }
   // ---------- campaign catalog (plan 12.2; experiment 2026-11-26 17:18) ----------
   // The campaigns page inside our iframe lists every campaign (ViewerDropsDashboard), also never-watched ones; opening an
   // entry loads DropCampaignDetails with the campaign's channel list. Details are cached per campaign id.
   const CATALOG_TTL = 2 * 3600000;
+  // One ViewerDropsDashboard answer of the campaigns page (pure: dev/test_catalog.js runs it). In our iframe the page asks
+  // twice: the first answer fails the integrity check (errors IntegrityCheckFailed, dropCampaigns null = 0 campaigns), then
+  // the page fetches /integrity and asks again with the full list (2026-12-12 16:38, exp catalog0-1212: 0 then 210). The old
+  // code took the first answer: 0 campaigns reported as success, every time from 11-29 to 12-12 (sometimes since 11-26).
+  // 0 is never a real catalog (Twitch lists 100+): wait for the next answer ('wait'); fetchCatalog fails after 20 s.
+  // >>> catalog
+  function dashStep(all, want, cache) {
+    all = all || [];
+    if (!all.length) return { act: 'wait' };
+    const stats = { all: all.length, active: all.filter(c => c.status === 'ACTIVE').length, want: all.filter(c => c.game && want.has(c.game.id)).map(c => c.status + ':' + String(c.name).slice(0, 30)),
+      // to check later (2026-11-28): campaigns that need no link but say connected false are skipped by the watcher (openCamps)
+      noLinkFalse: all.filter(c => c.status === 'ACTIVE' && c.connected === false && c.needLink === false).map(c => c.game ? c.game.name : '?') };
+    const list = all.filter(c => c.status === 'ACTIVE' && c.game && want.has(c.game.id));
+    const need = list.filter(c => !cache[c.id]);
+    return { act: need.length ? 'open' : 'ok', stats, list, need };
+  }
+  // <<< catalog
   async function fetchCatalog(gameIds) {
     const want = new Set(gameIds.filter(Boolean));
     if (!want.size) return null;
     const cache = S.campDetail = S.campDetail || {};
-    let need = [], list = null;
+    let need = [], list = null, emptyTimer = 0;
+    const shapes = [];
     const r = await runJob('camps', '/drops/campaigns', { timeout: 150000, onMsg: (m, f, done) => {
+      if (m.kind === 'dash-shape') { if (shapes.length < 4) shapes.push(m.data); return; }
       if (m.kind === 'dash') {
-        const all = m.data || [];
-        live.catStats = { all: all.length, active: all.filter(c => c.status === 'ACTIVE').length, want: all.filter(c => c.game && want.has(c.game.id)).map(c => c.status + ':' + String(c.name).slice(0, 30)) };
-        list = all.filter(c => c.status === 'ACTIVE' && c.game && want.has(c.game.id));
-        need = list.filter(c => !cache[c.id]);
-        if (!need.length) return done('ok');
+        const d = dashStep(m.data, want, cache);
+        if (d.act === 'wait') { if (!emptyTimer) emptyTimer = N.setTimeout(() => done('empty'), 20000); return; }
+        if (emptyTimer) { N.clearTimeout(emptyTimer); emptyTimer = 0; }
+        live.catStats = d.stats; list = d.list; need = d.need;
+        if (d.act === 'ok') return done('ok');
         const names = [...new Set(need.map(c => c.game.name))];
         N.setTimeout(() => safe('camps-open', () => {
           const doc = f.contentDocument, els = doc ? Array.from(doc.querySelectorAll('main [aria-expanded="false"]')) : [];
@@ -700,17 +825,53 @@ function BODY(BOOT) {
         if (need.every(c => cache[c.id])) done('ok');
       }
     } });
-    if (!list) { log('catalog-failed', { status: r.status, ms: r.ms }); return null; }
+    if (emptyTimer) N.clearTimeout(emptyTimer);
+    if (!list) {
+      log('catalog-failed', { status: r.status, ms: r.ms, shapes });
+      if (r.status === 'empty') notify(t('異常：讀 Twitch 的掉寶活動頁只讀到 0 個活動，看守清單現在看不到新活動（下次檢查會再試）', 'Problem: the Twitch drops campaigns page returned 0 campaigns, so the Watch list cannot see new campaigns right now (it retries at the next check)'), 'catempty');
+      return null;
+    }
     Object.keys(cache).forEach(id => { if (now() - cache[id].at > 14 * 86400000) delete cache[id]; });
-    S.camps = { at: now(), list: list.map(c => ({ id: c.id, name: c.name, game: c.game.id, gameName: c.game.name, connected: c.connected, watch: c.watch, endAt: c.endAt })) };
+    S.camps = { at: now(), list: list.map(c => ({ id: c.id, name: c.name, game: c.game.id, gameName: c.game.name, connected: c.connected, needLink: c.needLink, watch: c.watch, endAt: c.endAt })) };
     await saveState();
-    log('catalog', { status: r.status, ms: r.ms, camps: S.camps.list.length, stats: live.catStats || null, wantIds: [...want], newDetails: need.filter(c => cache[c.id]).length, missing: need.filter(c => !cache[c.id]).length });
+    log('catalog', { status: r.status, ms: r.ms, camps: S.camps.list.length, stats: live.catStats || null, shapes, wantIds: [...want], newDetails: need.filter(c => cache[c.id]).length, missing: need.filter(c => !cache[c.id]).length });
     return S.camps;
   }
   // campaigns of a game that are running, linked to the user's account, and not finished by us; null = catalog unknown
   function openCamps(gameId) {
     if (!S.camps || now() - S.camps.at > CATALOG_TTL) return null;
     return S.camps.list.filter(c => c.game === gameId && c.connected !== false && c.watch !== false && !(S.campDone || {})[c.id] && (!c.endAt || Date.parse(c.endAt) > now()));
+  }
+  // every running campaign the catalog lists for this game must be linked to the user's game account and is not: nothing to mine
+  // (user 2026-11-28). Catalog unknown, or no campaign listed for the game: false (never decided on missing data)
+  function unlinkedOnly(gameId) {
+    if (!gameId || !S.camps || now() - S.camps.at > CATALOG_TTL) return false;
+    const mine = S.camps.list.filter(c => c.game === gameId && (!c.endAt || Date.parse(c.endAt) > now()));
+    return mine.length > 0 && mine.every(mustLink);
+  }
+  // one browser notification per unlinked campaign of a list game or the game being mined; remembered in S.linkWarned
+  // (survives reloads) until the campaign ends. Linking the account makes the catalog say connected: mining resumes by itself
+  const whenStr = ms => { const d = new Date(ms); return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hhmm(ms); };
+  async function linkWarn() {
+    if (!S.camps) return;
+    const warned = S.linkWarned = S.linkWarned || {};
+    Object.keys(warned).forEach(id => { if (warned[id] && warned[id] < now()) delete warned[id]; });
+    const ids = new Set(settings.watch.map(w => w.id).concat(S.parked ? [] : [S.gameId]).filter(Boolean));
+    const fresh = S.camps.list.filter(c => mustLink(c) && ids.has(c.game) && !(c.id in warned) && (!c.endAt || Date.parse(c.endAt) > now()));
+    if (!fresh.length) return;
+    for (const c of fresh) {
+      const end = c.endAt ? Date.parse(c.endAt) : 0;
+      warned[c.id] = end || now() + 30 * 86400000;
+      const listed = watchRank(c.game) < Infinity;
+      const endZh = end ? '（' + whenStr(end) + ' 結束）' : '', endEn = end ? ' (ends ' + whenStr(end) + ')' : '';
+      const zh = c.gameName + '「' + c.name + '」' + endZh + '沒有連結遊戲帳號，所以不挖。' + (listed ? '連結後會自動開始挖' : '連結帳號並把它加進「看守清單…」後會自動開始挖');
+      const en = c.gameName + ' "' + c.name + '"' + endEn + ' is not linked to your game account, so it is not mined. ' + (listed ? 'Once linked, mining starts by itself' : 'Link it and add the game from "Watch list…", and mining starts by itself');
+      log('link-warn', { camp: c.id, game: c.game, listed });
+      // the time only in the pop-up: menu lines carry their own time
+      notify(t('警告：' + zh, 'Warning: ' + en), null, false);
+      GM.notify('Twitch Drop Keeper', t('警告：' + hhmm(now()) + ' 發現 ' + zh, 'Warning: found at ' + hhmm(now()) + ': ' + en)).catch(e => logErr('notify', e));
+    }
+    await saveState();
   }
   const campAllow = c => { const d = (S.campDetail || {})[c.id]; return d && d.en !== false && Array.isArray(d.ch) && d.ch.length ? d.ch : null; };
   // stream choice inside a game: if every open campaign is limited to channels, only those channels; else theirs first
@@ -774,7 +935,8 @@ function BODY(BOOT) {
     return false;
   }
   async function hopToLogin(login, reason) {
-    S.hops = S.hops || []; S.hops.push(now()); S.pendingNav = { to: login, at: now(), reason }; S.waitCand = 0;
+    // the watcher's own move: a "user chose this channel" mark not used yet must not silence the next channel
+    S.hops = S.hops || []; S.hops.push(now()); S.pendingNav = { to: login, at: now(), reason }; S.seriesQuiet = null;
     await saveState(); await flush(); location.assign('/' + login);
   }
   // mine game w on one of its listed streams (official channels first); remembers the interrupted non-list run (plan 12.1-3)
@@ -784,7 +946,7 @@ function BODY(BOOT) {
     const why = canHopNow(); if (why) { log('watch-defer', { game: w.name, why }); S.watchRetry = true; await saveState(); return 'defer'; }
     if (!(await mayTakeTab(w.name))) return 'defer';
     if (!keepOrigin && !S.parked && S.gameId && watchRank(S.gameId) === Infinity && S.channel) S.origin = { channel: S.channel, gameId: S.gameId, gameName: S.gameName, slug: S.slug, at: now() };
-    Object.assign(S, { gameId: w.id, gameName: w.name, slug: w.slug, parked: false, parkProbe: 0, invMin: null, invProgAt: 0, failStreak: 0, noHop: false, watchRetry: false });
+    Object.assign(S, { gameId: w.id, gameName: w.name, slug: w.slug, parked: false, invMin: null, invProgAt: 0, failStreak: 0, noHop: false, watchRetry: false });
     log('watch-switch', { reason, game: w.name, to: cands[0].login, origin: S.origin ? S.origin.channel : null });
     notify(t('換去挖清單上的遊戲：' + w.name + '（' + cands[0].login + '）', 'Switched to a Watch list game: ' + w.name + ' (' + cands[0].login + ')'));
     await hopToLogin(cands[0].login, reason);
@@ -801,7 +963,17 @@ function BODY(BOOT) {
     }
     S.watchAt = now(); S.watchRetry = false; await saveState();
     const t0 = now(), res = [];
-    await fetchCatalog(settings.watch.map(w => w.id).concat(S.parked ? [] : [S.gameId]));
+    const cat = await fetchCatalog(settings.watch.map(w => w.id).concat(S.parked ? [] : [S.gameId]));
+    if (cat) {
+      await linkWarn();
+      // the game being mined has only campaigns not linked to the account: nothing to mine (only on a catalog read just now)
+      if (!S.parked && unlinkedOnly(S.gameId)) {
+        log('game-unlinked', { game: S.gameId, camps: S.camps.list.filter(c => c.game === S.gameId).map(c => c.id) });
+        log('watch-check', { gap, ms: now() - t0, res });
+        if (await nextAfterDone('unlinked')) return true;
+        await parkNow({ why: 'unlinked' }); return true;
+      }
+    }
     const curRank = S.parked ? Infinity : watchRank(S.gameId);
     for (let i = 0; i < settings.watch.length && i < curRank; i++) {
       const w = settings.watch[i];
@@ -946,23 +1118,11 @@ function BODY(BOOT) {
     // ---- parked on the inventory page ----
     if (S.parked) {
       const wake = async why => {
-        if (S.parkProbe && channelFromUrl()) S.channel = channelFromUrl(); // woken on the probed channel: mine there
-        S.parked = false; S.parkProbe = 0; S.pendingNav = { to: S.channel, at: now(), reason: 'wake' }; await saveState();
+        S.parked = false; S.pendingNav = { to: S.channel, at: now(), reason: 'wake' }; await saveState();
         notify(t('有新的掉寶，回去挖：' + S.channel, 'New drops available, back to mining: ' + S.channel)); log('wake', { why }); await flush();
         if (channelFromUrl() !== S.channel) location.assign('/' + S.channel);
       };
-      // wake probe: visit the channel page (video kept paused by playGuard) and read its own progress
-      if (S.parkProbe) {
-        if (!channelFromUrl()) { location.assign('/' + (S.parkProbeTo || S.channel)); return; }
-        playGuard();
-        const g = gameDone();
-        if (g.why === 'no-progress-data' && now() - S.parkProbe < 3 * MIN) return;
-        log('park-probe', g);
-        if (!g.done && g.why.startsWith('open:')) return wake(g.why);
-        S.parkProbe = 0; await saveState(); await flush();
-        location.assign('/drops/inventory'); return;
-      }
-      // We only ever take a parked tab to the inventory (or a probe, handled above). Anywhere else = the user took it
+      // We only ever take a parked tab to the inventory. Anywhere else = the user took it
       // ("borrowed", 2026-11-26 18:27: sent back twice): no redirect, no pausing, our mute off. Watching goes on
       // (user's choice 2c): a list game with drops takes the tab only while it is in the background (mayTakeTab).
       if (!path.startsWith('/drops')) {
@@ -976,17 +1136,11 @@ function BODY(BOOT) {
       if (retry || now() - (S.parkCheckAt || 0) >= (dv('devParkEvery') || WATCH_PARKED)) {
         S.parkCheckAt = now(); await saveState();
         await scan('park-check');
-        // inventory shows an unclaimed target-game drop (daily reset / new campaign already started)
-        if (S.gameId && targetCampaigns(live.inv).some(c => c.game && c.game.id === S.gameId && (c.timeBasedDrops || []).some(t => t.self && !t.self.isClaimed))) { if (await mayTakeTab(S.gameName)) return wake('inventory'); return; }
+        // inventory shows an unclaimed drop of the last game (daily reset / new campaign already started), if it is still listed
+        if (S.gameId && watchRank(S.gameId) < Infinity && !unlinkedOnly(S.gameId) && targetCampaigns(live.inv).some(c => c.game && c.game.id === S.gameId && (c.timeBasedDrops || []).some(t => t.self && !t.self.isClaimed))) { if (await mayTakeTab(S.gameName)) return wake('inventory'); return; }
         // a list game whose inventory shows unclaimed drops is not "done" any more
         if (S.watchDone) Object.keys(S.watchDone).forEach(id => { if (targetCampaigns(live.inv).some(c => c.game && c.game.id === id && (c.timeBasedDrops || []).some(t => t.self && !t.self.isClaimed))) delete S.watchDone[id]; });
-        if (await watchCheck()) return;
-        if (!S.gameId || watchRank(S.gameId) < Infinity || S.borrowed) return; // list games: checked above; the probe below navigates
-        // probe a live channel that has drops for the game, not only the last one (night of 2026-11-26: that channel stopped
-        // listing the campaign from 02:15 on, so a new campaign would have been missed)
-        const to = await probeTarget();
-        if (!to) { log('park-probe-skip', { why: 'no-drops-streams' }); return; }
-        S.parkProbe = now(); S.parkProbeTo = to; await saveState(); log('park-probe-start', { to }); await flush(); location.assign('/' + to);
+        await watchCheck();
       }
       return;
     }
@@ -1015,9 +1169,10 @@ function BODY(BOOT) {
         log('carried', { from: S.channel, to: login, raid, ok: e.ok, why: e.why });
         S.channel = login; S.offlineAt = 0; await saveState();
         if (!e.ok) return hop('carried-ineligible');
+        await tabMute(true, 'carried');   // an in-page move: no boot, so the landing mute is here
       } else {
         log('manual-change', { from: S.channel, to: login, ok: e.ok, why: e.why });
-        if (e.ok) { S.channel = login; await saveState(); }
+        if (e.ok) { S.channel = login; S.seriesQuiet = login; await saveState(); await tabMute(true, 'manual-change'); }
         else return stopMining(t('你換到不符合條件的頻道（' + e.why + '）', 'You switched to a channel that does not qualify (' + e.why + ')'));
       }
     } else if (S.pendingNav && S.pendingNav.to === login) { S.pendingNav = null; S.landedAt = S.landedAt || now(); await saveState(); }
@@ -1036,6 +1191,8 @@ function BODY(BOOT) {
     }
     if (e.ok === false && e.why === 'other-game') { log('category-changed', { game: live.chGame }); return hop('category'); }
     if (e.ok === false && (e.why === 'no-drops' || e.why === 'no-target-drops')) { log('no-drops-here', { why: e.why }); return hop('no-drops'); }
+    // ---- a new drops campaign on the channel we mine? (handoff/交接-新活動通知.md) ----
+    await seriesCheck(login);
     // ---- watch list (plan 12): every 25 min, or 3 min after a switch the hop limits held back ----
     if (now() - (S.watchAt || 0) >= WATCH_MINING || (S.watchRetry && now() - (S.watchAt || 0) >= 3 * MIN)) { if (await watchCheck()) return; }
     // ---- done? park ----
@@ -1063,9 +1220,7 @@ function BODY(BOOT) {
       S.watchDone = S.watchDone || {}; S.watchDone[S.gameId] = now(); await saveState();
       log('game-done', g);
       if (await nextAfterDone('all-claimed')) return;
-      S.parked = true; S.parkCheckAt = now(); S.watchAt = now(); await saveState();
-      log('park', g); notify(t('目標遊戲的掉寶都領完了，停在庫存頁', 'All drops for the target game are claimed, parked on the Inventory page')); await flush();
-      location.assign('/drops/inventory'); return;
+      return parkNow(g);
     }
     // ---- accrual: verify after landing, then watch for stall ----
     if (live.lastProg && live.lastProg > (S.lastProgSeen || 0)) { S.accrued = (S.accrued || 0) + Math.max(0, Math.round((live.lastProg - (S.lastProgSeen || live.lastProg)) / MIN)); S.lastProgSeen = live.lastProg; S.failStreak = 0; if (S.verifyPending) { S.verifyPending = false; log('verified', { login }); } await saveState(); }
@@ -1081,8 +1236,6 @@ function BODY(BOOT) {
       if (live.otherProg && now() - live.otherProg < 10 * MIN) { log('user-elsewhere', { ch: live.otherProgCh }); notify(t('你在別的分頁看掉寶直播，挖寶分頁暫時不換台', 'You are watching a drops stream in another tab, so the mining tab will not switch channels for now'), 'elsewhere'); }
       else { log('stall', { lastAccAgo: Math.round((now() - lastAcc) / 1000) }); live.startedAt = now(); return hop('stall'); }
     }
-    // ---- waiting for candidates ----
-    if (S.waitCand && now() - S.waitCand > 15 * MIN) { S.waitCand = 0; return hop('retry-candidates'); }
     // ---- claims ----
     const evOn = !((settings.dev || DEV) && S.devNoEvent); // dev: prove the 10-minute scan alone still claims
     const due = (evOn && live.claimAvail > live.lastScan) || now() - live.lastScan > (dv('devScanEvery') || 10 * MIN);
@@ -1095,21 +1248,50 @@ function BODY(BOOT) {
     return m ? decodeURIComponent(m[1]).toLowerCase() : null;
   }
 
-  // The watch list replaces the old auto-start (user 2026-11-26). With no watcher anywhere, a Twitch tab left on a drops
-  // page (e.g. the inventory) in the background becomes the watcher. Channel pages are never taken: the user may be
-  // listening there (review 2026-11-25, point 10).
+  // A passive tab that may become the miner (pure: dev/test_takeover.js runs it). Two rules, one check:
+  // - auto-watch (user 2026-11-26, the watch list replacing the old auto-start): with no watcher anywhere, a Twitch tab left
+  //   on a drops page in the background becomes the watcher, even after "Stop mining".
+  // - takeover (2026-12-12, the Chzzk rule C3 of 2026-11-28): a mining job nobody runs (Edge closed overnight: the boot paths
+  //   need sessionStorage or a heartbeat under 30 min, so nothing took it for 13 days) is taken by a background tab on the
+  //   inventory, a watch-list game's category page, or the job's own channel. The stored job must still say mining, so
+  //   after "Stop mining" nothing comes back. This replaces 11-25's "never after 30 min" for these pages.
+  // Both: the lock without a heartbeat for 5 min, this tab in the background for 5 min. Other channel pages are never
+  // taken: the user may be listening there (review 2026-11-25, point 10).
+  // st/lock as stored now, hiddenFor = how long this tab has been in the background, chan = this page's channel (or null)
+  // >>> takeover
+  function takeoverCheck(st, lock, hiddenFor, path, chan, watch, t0) {
+    const Q = 5 * 60000;
+    if (!(hiddenFor >= Q)) return { ok: false, why: 'not-hidden' };
+    if (lock && t0 - lock.hb < Q) return { ok: false, why: 'lock-fresh' };
+    const listed = (watch || []).length > 0;
+    const drops = path.startsWith('/drops');
+    if (!st || !st.mining) return drops && listed ? { ok: true, why: 'auto-watch' } : { ok: false, why: 'not-mining' };
+    const m = path.match(/^\/directory\/(?:category|game)\/([^/?#]+)/);
+    const slug = m && decodeURIComponent(m[1]).toLowerCase();
+    if (slug && watch.some(w => w && w.slug === slug)) return { ok: true, why: 'category' };
+    if (st.channel && chan === st.channel) return { ok: true, why: 'own-live' };
+    // a start off a channel page needs the watch list (startMining refuses with a loud notice otherwise)
+    if (drops && listed) return { ok: true, why: path.startsWith('/drops/inventory') ? 'inventory' : 'auto-watch' };
+    return { ok: false, why: drops ? 'no-watch' : 'page' };
+  }
+  // <<< takeover
   async function passiveTick() {
-    if (!location.pathname.startsWith('/drops')) return;
-    if (!live.hiddenSince || now() - live.hiddenSince < 5 * MIN) return;
-    // this tab may become the watcher, so it must run the current body: reload a hidden drops page when a newer one is
-    // stored (2026-11-26 15:17: a reloaded tab started the previous body, and passive tabs never picked up updates)
+    const t0 = now();
+    if (!live.hiddenSince || t0 - live.hiddenSince < 5 * MIN) return;   // cheap test first: most passive tabs are in front
+    if (live.watchClaimAt && t0 - live.watchClaimAt < 5 * MIN) return;  // at most one try per 5 minutes
+    live.watchClaimAt = t0;
+    await reloadSettings();
+    const [st, l] = await Promise.all([GM.get('tdk.state', null), GM.get('tdk.lock', null)]);
+    const v = takeoverCheck(st, l, t0 - live.hiddenSince, location.pathname, channelFromUrl(), settings.watch, t0);
+    // an orphaned job this tab cannot take: once per page, so the log shows where the Twitch tabs were
+    if (!v.ok) { if ((v.why === 'page' || v.why === 'no-watch') && live.takeSkip !== location.pathname) { live.takeSkip = location.pathname; log('takeover-skip', { why: v.why, path: location.pathname.slice(0, 60), hbAgo: l ? t0 - l.hb : null }); } return; }
+    // this tab becomes the watcher, so it must run the current body: reload when a newer one is stored (2026-11-26 15:17:
+    // a reloaded tab started the previous body, and passive tabs never picked up updates)
     if (live.bootLatest) { const ver = await GM.version().catch(() => null); if (ver && ver.latest && ver.latest !== live.bootLatest && ver.latest !== VERSION) { log('passive-update-reload', { v: ver.latest }); await flush(); location.reload(); return; } }
-    if (live.watchClaimAt && now() - live.watchClaimAt < 5 * MIN) return;
-    live.watchClaimAt = now();
-    await reloadSettings(); if (!settings.watch.length) return;
-    const l = await GM.get('tdk.lock', null); if (l && now() - l.hb < 5 * MIN) return;
-    log('auto-watch', { path: location.pathname.slice(0, 40) });
-    await startMining('auto-watch');
+    // two background tabs may try at once: startMining's takeLock keeps only the last writer, and a loser that still
+    // started finds the other token at its next heartbeat or boot and turns passive
+    log(v.why === 'auto-watch' ? 'auto-watch' : 'takeover', { why: v.why, path: location.pathname.slice(0, 60), from: st && st.tab, hbAgo: l ? t0 - l.hb : null });
+    await startMining(v.why === 'auto-watch' ? 'auto-watch' : 'takeover');
   }
 
   // ---------- menu ----------
@@ -1241,6 +1423,7 @@ function BODY(BOOT) {
     try {
       GM.started().catch(() => {});
       tabId = await GM.tab();
+      live.notified = noteMerge(live.notified, await GM.get('tdk.notified', null), now()); // see notify: once per 6 h across loads
       settings = Object.assign(settings, (await GM.get('tdk.settings', null)) || {});
       await loadState();
       const l = await GM.get('tdk.lock', null);
@@ -1252,7 +1435,8 @@ function BODY(BOOT) {
         else if (navAt && now() - navAt < 30000) { const old = l.tab; l.tab = tabId; l.hb = now(); await GM.set('tdk.lock', l); S.tab = tabId; await saveState(); miner = true; log('tab-id-changed', { old, navAgo: now() - navAt, discarded: !!document.wasDiscarded }); }
         else { log('duplicate', { navAgo: navAt ? now() - navAt : null }); await setHint(null); }
       } else if (hint) { await setHint(null); }
-      // only shortly after the old tab went quiet: a closed mining tab must not come back days later (review 2026-11-25)
+      // only shortly after the old tab went quiet (review 2026-11-25). Later than 30 min, a tab in the background takes the
+      // job in passiveTick (takeover, 2026-12-12) unless the user stopped it
       else if (S.mining && l && !fresh && now() - l.hb < 30 * MIN && (channelFromUrl() === S.channel || location.pathname.startsWith('/drops/inventory'))) {
         // Edge restart lost sessionStorage: same channel, lock expired -> take over (hooks after reload)
         const token = S.token || now().toString(36);
@@ -1309,9 +1493,10 @@ function BODY(BOOT) {
       // keep Edge from freezing the hidden mining tab (2026-11-25 experiment: a silent background tab froze after ~14 min,
       // one holding a Web Lock kept running 37+ min); the lock is never released while this page lives
       if (miner && navigator.locks) { const name = 'tdk-awake-' + tabId + '-' + now(); navigator.locks.request(name, () => { log('awake-lock', { name }); return new Promise(() => {}); }).catch(e => logErr('awake-lock', e)); }
-      if (miner && S.token && S.muteRun !== S.token) { const r = await tabMute(true, 'boot'); if (r) { S.muteRun = S.token; await saveState(); } }
+      // every page load of the miner is a landing; not while parked in a tab the user took (the parked tick lifts our mute there)
+      if (miner && S.token && !(S.parked && !location.pathname.startsWith('/drops'))) await tabMute(true, 'boot');
       // parked (incl. the wake probe on a channel page): keep the video paused from the start, not only at ticks
-      if (miner && S.parked) N.setInterval(() => safe('park-pause', () => { if (!S.parked || S.borrowed || !(S.parkProbe || location.pathname.startsWith('/drops'))) return; const v = mainVideo(); if (v && !v.paused) v.pause(); }), 1000);
+      if (miner && S.parked) N.setInterval(() => safe('park-pause', () => { if (!S.parked || S.borrowed || !location.pathname.startsWith('/drops')) return; const v = mainVideo(); if (v && !v.paused) v.pause(); }), 1000);
       N.setInterval(() => { tick().catch(e => logErr('tick', e)); }, 60000);
       N.setTimeout(() => { tick().catch(e => logErr('tick', e)); }, 15000);
       await flush();

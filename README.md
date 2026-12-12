@@ -21,6 +21,7 @@ The script's own menu and messages follow Twitch's language: Chinese shows Tradi
 - Microsoft Edge with Tampermonkey (tested with Tampermonkey 5.5). Other Chromium browsers may work but have not been tried.
 - Tampermonkey must support `GM_audio` (used to mute the tab).
 - Logged in to Twitch, with the game accounts linked where a campaign requires it.
+- **Media autoplay allowed.** A tab you have never clicked (for example one restored after the browser restarts) may only play video with sound if the browser allows autoplay; otherwise the player keeps getting paused in the background. In Edge: `edge://settings/content/mediaAutoplay` → **Allow**. Tested with this global setting; adding only `twitch.tv` as an allowed site has not been tested.
 
 ## Install
 
@@ -42,22 +43,25 @@ Everything is in the Tampermonkey menu on a Twitch page:
 | Export log | Downloads this tab's log as JSON (useful for bug reports). |
 | Status line and last 3 messages | Click one to see the full text. |
 
-**Watch list.** Add the games you care about, highest priority first. While mining or parked, the tab checks every 25 minutes (mining) or 55 minutes (parked). When a listed game has a stream with drops, it switches there. Official channels named by the campaign come first. When a listed game is done, it goes to the next listed game, then back to what you were watching, then parks on the inventory page.
+**Watch list.** Add the games you care about, highest priority first. While mining or parked, the tab checks every 25 minutes (mining) or 55 minutes (parked). When a listed game has a stream with drops, it switches there. Official channels named by the campaign come first. When a listed game is done, it goes to the next listed game, then back to what you were watching, then parks on the inventory page. While parked, only listed games are checked: a game you mined without adding it to the list is not followed after it ends (the parking message reminds you to add it).
 
 **While it runs**
 
-- The tab is muted at tab level and the video keeps playing. Leave the tab open in the background.
+- The tab is muted at tab level and the video keeps playing. Leave the tab open in the background. Stopping unmutes the tab.
 - The tab title starts with ⛏ (mining), ⏸ (parked) or ⚠ (a problem in the last 30 minutes).
-- Normal messages only go to the menu. A browser notification appears only when something needs you, and problem messages start with "Problem:".
+- Normal messages only go to the menu. A browser notification appears only when something needs you, and problem messages start with "Problem:". The same kind of notification appears at most once every 6 hours, and reloading the page does not reset that (this part has only been checked with unit tests, not in daily use).
+- If the campaign list comes back with 0 campaigns, that counts as a failure: you get a "Problem:" notification and it retries at the next check. (Twitch's first answer to a hidden page is sometimes an integrity-check error with an empty list; the script now waits for the full answer.)
+- A campaign that needs a linked game account you have not linked gets one warning. If every campaign of the game being mined needs a missing link, it moves to the next listed game or parks. (Only checked against saved campaign data; no real unlinked campaign has come up yet.)
 - If you use the parked tab to watch another channel, it lets you. It stops redirecting and unmutes the tab. When a listed game gets drops, it switches only once the tab is in the background; while you are looking at it, it just notifies you.
 
 **Two Twitch tabs** are fine: only one tab mines at a time (a lock in Tampermonkey storage). Starting in another tab takes over.
 
+**When the mining tab is gone** (closed, or the browser was restarted), another Twitch tab picks the job up by itself. It has to be on the inventory page, the category page of a watch-list game, or the channel that was being mined, and it has to stay in the background. Once the old tab has been silent for 5 minutes and this tab has been in the background for 5 minutes, it takes over, usually within about 10 minutes. No notification is shown. A tab that the browser restored but has not loaded yet runs nothing until you open or reload it. Tested: takeover from a category page after a reload. Not tested: a full round after a real browser restart (takeover, then switching to a stream and playing on its own).
+
 ## Known limits
 
 - **Edge can discard a background tab** (for example under memory pressure). A discarded tab runs nothing until you click it. When it comes back, the script tells you how long it was gone. Edge's "Never put these sites to sleep" setting (Settings → System and performance) helps with sleeping tabs, but not with every discard.
-- A campaign that needs a linked game account will not claim until you link it. After 3 failed claims you get a notification.
-- New campaigns are found from Twitch's campaign list and game directories. A campaign Twitch has not listed yet cannot be found.
+- A campaign that needs a linked game account will not claim until you link it. After 3 failed claims you get a notification.- New campaigns are found from Twitch's campaign list and game directories. A campaign Twitch has not listed yet cannot be found.
 
 ## Privacy
 

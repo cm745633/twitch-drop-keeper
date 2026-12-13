@@ -31,6 +31,11 @@ The script's own menu and messages follow Twitch's language: Chinese shows Tradi
 
 There is no automatic update. To update, install the new file the same way.
 
+**1.1.1 fixes (update recommended, both bugs are in 1.0.0 and 1.1.0):**
+- Reloading the mining tab on a page such as a game's category page made it reload itself endlessly. Now it stays on that page; a parked tab keeps watching, the same as when you use it to watch something else. Tested in Edge: pressing F5 on a category page several times, the tab stays the mining tab.
+- Reloading within a few seconds after "Start mining in this tab" could turn the tab back into an ordinary tab. Now it recognises its own lock. Only checked with unit tests (in Edge only the category-page F5 above was run).
+- New safety brake: if the tab reloads or changes pages by itself more than 5 times within 2 minutes, it stops doing so for 10 minutes and shows a "Problem:" notification. Only checked with unit tests.
+
 ## Use
 
 Everything is in the Tampermonkey menu on a Twitch page:

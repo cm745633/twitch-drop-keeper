@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Drop Keeper
 // @namespace    twitch-drop-keeper
-// @version      1.1.0
+// @version      1.1.1
 // @description  Keeps one Twitch tab mining drops in the background: claims them, switches channels when a stream ends or stalls, watches a list of games for new drop campaigns.
 // @match        https://www.twitch.tv/*
 // @match        https://twitch.tv/*
@@ -35,7 +35,7 @@
   const TOP = window === window.top;
   // Twitch's own iframes: do nothing. Only our hidden work iframes (window.name tdk-*) get the body.
   if (!TOP && !/^tdk-/.test(window.name || '')) return;
-  const V = '1.1.0';
+  const V = '1.1.1';
 
   // ---- bridge ----
   const EV = 'tdk' + Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
@@ -290,6 +290,43 @@ function BODY(BOOT) {
     if (seg.length !== 1 || RESERVED.test(seg[0].toLowerCase())) return null;
     return seg[0].toLowerCase();
   }
+  // >>> navguard
+  // pages where the mining tab installs its hooks at document start (channel, /drops...). A reload re-runs that test on
+  // the same URL, so reloading for missing hooks only helps where this is true (2026-12-13 14:12: on a category page it
+  // reloaded 124 times in 100 s)
+  const hookPage = (path, chan) => !!chan || String(path || '').startsWith('/drops');
+  const hookReload = (miner, hooked, path, chan) => !!miner && !hooked && hookPage(path, chan);
+  // last-resort brake on the tab's own reloads and page changes: at most NAV_MAX in NAV_WIN, then none for NAV_STOP.
+  // Normal use: at most 5 boots of one tab in 2 min (dev/live.log 11-24..12-12, user reloads included)
+  // NAV_STOP 10 min (user 2026-12-13, was 30): a real loop costs 5 loads per 10 min either way; a false trip costs less mining
+  const NAV_MAX = 5, NAV_WIN = 2 * 60000, NAV_STOP = 10 * 60000;
+  function navGuard(rec, at) {
+    const r = rec && typeof rec === 'object' ? rec : {};
+    if (r.stopUntil && at < r.stopUntil) return { ok: false, tripped: false, rec: r };
+    const ts = (Array.isArray(r.ts) ? r.ts : []).filter(x => at - x < NAV_WIN && x <= at);
+    if (ts.length >= NAV_MAX) return { ok: false, tripped: true, rec: { ts: [], stopUntil: at + NAV_STOP } };
+    ts.push(at);
+    return { ok: true, tripped: false, rec: { ts, stopUntil: 0 } };
+  }
+  // <<< navguard
+  // >>> bootrole
+  // who this tab is at boot, from the tab's hint (sessionStorage tdk.mine), the lock and whether a job is running.
+  // own-lock (2026-12-13 14:29): startMining writes the lock first and the state and the hint only after its 5 s check;
+  // an F5 inside that window left lock and hint with different tokens and the mining tab came back passive. A fresh lock
+  // with this tab's id was written by this tab, so it is still the miner and adopts the lock's token.
+  function bootRole(hint, l, tab, mining, navAgo, at) {
+    if (!l || !mining) return hint ? 'drop-hint' : 'none';
+    const fresh = at - l.hb < 3 * 60000;
+    if (hint && l.token === hint) {
+      if (l.tab === tab) return 'miner';
+      if (!fresh) return 'restored-tab';
+      if (navAgo != null && navAgo < 30000) return 'tab-id-changed';
+      return 'duplicate';
+    }
+    if (l.tab === tab && fresh) return 'own-lock';
+    return hint ? 'drop-hint' : 'none';
+  }
+  // <<< bootrole
   const urlParam = k => new URLSearchParams(location.search).get(k);
   const slugify = s => String(s || '').toLowerCase().replace(/&/g, 'and').replace(/['’:]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
@@ -378,7 +415,7 @@ function BODY(BOOT) {
   const hint = (() => { try { return sessionStorage.getItem('tdk.mine'); } catch (e) { return null; } })();
   // when this tab last left a page; a copied tab carries an old value (2026-11-25: tab id changed on a hop)
   const navAt = (() => { try { return +sessionStorage.getItem('tdk.navAt') || 0; } catch (e) { return 0; } })();
-  if (hint && (channelFromUrl() || location.pathname.startsWith('/drops'))) installHooks();
+  if (hint && hookPage(location.pathname, channelFromUrl())) installHooks();
 
   // live (not persisted) observations
   const live = {
@@ -505,6 +542,22 @@ function BODY(BOOT) {
     l.hb = now(); await GM.set('tdk.lock', l); return true;
   }
 
+  // every reload or page change this tab makes by itself goes through here (url null = reload); navGuard brakes a loop.
+  // false = held back: the caller just carries on in this page
+  async function selfNav(url, why) {
+    let rec = null; try { rec = JSON.parse(sessionStorage.getItem('tdk.selfNav') || 'null'); } catch (e) { /* none */ }
+    const g = navGuard(rec, now());
+    try { sessionStorage.setItem('tdk.selfNav', JSON.stringify(g.rec)); } catch (e) { /* ignore */ }
+    if (!g.ok) {
+      log(g.tripped ? 'nav-loop' : 'nav-blocked', { why, to: url == null ? 'reload' : String(url).slice(0, 60), path: location.pathname.slice(0, 60), until: g.rec.stopUntil || null });
+      if (g.tripped) notify(t('異常：挖寶分頁 2 分鐘內自己重新載入或換頁超過 ' + NAV_MAX + ' 次，看起來卡在循環；接下來 ' + NAV_STOP / 60000 + ' 分鐘不再自己換頁', 'Problem: the mining tab reloaded or changed pages by itself more than ' + NAV_MAX + ' times in 2 minutes and looks stuck in a loop; it will not change pages by itself for the next ' + NAV_STOP / 60000 + ' minutes'), 'navloop');
+      await flush(); return false;
+    }
+    await flush();
+    if (url == null) location.reload(); else location.assign(url);
+    return true;
+  }
+
   // ---------- start / stop ----------
   async function startMining(how) {
     const login = channelFromUrl();
@@ -512,6 +565,8 @@ function BODY(BOOT) {
     // not on a channel page: with a watch list, start parked and let the watch check pick the game (plan 12.2)
     if (!login && !settings.watch.length) { notify(t('請在 Twitch 頻道頁開始挖寶，或先在「看守清單」加入遊戲', 'Open a Twitch channel page to start mining, or add a game to the Watch list first'), null, true); return; }
     const token = now().toString(36) + Math.random().toString(36).slice(2, 7);
+    // sent before the lock changes: a reload during takeLock's 5 s check lost the menu click and the start (2026-12-13 14:29)
+    log('start-try', { how, path: location.pathname.slice(0, 60), wasMiner: miner }); await flush();
     // a background tab taking over lost the race to another one: nothing for the user to know
     if (!(await takeLock(token))) { if (how === 'takeover' || how === 'auto-watch') { const l = await GM.get('tdk.lock', null); log('takeover-lost', { how, holder: l && l.tab }); return; } notify(t('開始失敗：另一個分頁搶到了挖寶鎖', 'Could not start: another tab took the mining lock'), null, true); return; }
     await loadState();
@@ -524,8 +579,7 @@ function BODY(BOOT) {
     await saveState(); await setHint(token);
     log('start', { how, login });
     notify(login ? t('開始挖寶：' + login, 'Mining started: ' + login) : t('開始看守清單：' + settings.watch.map(w => w.name).join('、'), 'Watching the list: ' + settings.watch.map(w => w.name).join(', ')), null, how === 'menu');
-    await flush();
-    if (login || location.pathname.startsWith('/drops/inventory')) location.reload(); else location.assign('/drops/inventory');
+    await selfNav(login || location.pathname.startsWith('/drops/inventory') ? null : '/drops/inventory', 'start');
   }
   async function stopMining(reason, userStop) {
     log('stop', { reason, userStop: !!userStop });
@@ -635,8 +689,8 @@ function BODY(BOOT) {
   async function fallbackScan(reason) {
     // iframe route broken: navigate this tab to the inventory, claim there, come back
     log('fallback-scan', { reason });
-    S.pendingNav = { to: S.channel, at: now(), reason: 'fallback-return' }; S.fallbackClaim = true; await saveState(); await flush();
-    location.assign('/drops/inventory');
+    S.pendingNav = { to: S.channel, at: now(), reason: 'fallback-return' }; S.fallbackClaim = true; await saveState();
+    await selfNav('/drops/inventory', 'fallback-scan');
   }
 
   // per-game accrual bookkeeping from inventory snapshots
@@ -773,8 +827,7 @@ function BODY(BOOT) {
       ? t(name + ' 沒有帶掉寶的直播了（直播結束或活動到期），停在庫存頁', 'No live stream has drops for ' + name + ' any more (streams ended or the campaign expired), parked on the Inventory page')
       : t(name + ' 的掉寶都領完了，停在庫存頁', 'All drops for ' + name + ' are claimed, parked on the Inventory page');
     notify(msg + (off ? t('。想在它有新掉寶時自動回來，就從「看守清單…」把它加進去', '. To come back when it has drops again, add it from "Watch list…"') : ''));
-    await flush();
-    location.assign('/drops/inventory');
+    await selfNav('/drops/inventory', 'park');
   }
   // ---------- campaign catalog (plan 12.2; experiment 2026-11-26 17:18) ----------
   // The campaigns page inside our iframe lists every campaign (ViewerDropsDashboard), also never-watched ones; opening an
@@ -937,7 +990,7 @@ function BODY(BOOT) {
   async function hopToLogin(login, reason) {
     // the watcher's own move: a "user chose this channel" mark not used yet must not silence the next channel
     S.hops = S.hops || []; S.hops.push(now()); S.pendingNav = { to: login, at: now(), reason }; S.seriesQuiet = null;
-    await saveState(); await flush(); location.assign('/' + login);
+    await saveState(); await selfNav('/' + login, 'hop');
   }
   // mine game w on one of its listed streams (official channels first); remembers the interrupted non-list run (plan 12.1-3)
   async function switchToGame(w, reason, list, keepOrigin) {
@@ -1079,7 +1132,7 @@ function BODY(BOOT) {
   async function reloadLimited(why) {
     S.reloads = (S.reloads || []).filter(t => now() - t < 3600000);
     if (S.reloads.length >= 3) { log('reload-skip', { why }); return {}; }
-    S.reloads.push(now()); await saveState(); log('reload', { why }); await flush(); location.reload(); return {};
+    S.reloads.push(now()); await saveState(); log('reload', { why }); await selfNav(null, why); return {};
   }
 
   // ---------- tick ----------
@@ -1113,14 +1166,14 @@ function BODY(BOOT) {
     // not through reloadLimited: its 3-per-hour budget is for recovering a stuck player; spent by updates it dropped the
     // update for good (2026-11-26 17:55 reload-skip). A new version is only stored when the body changes, so no loop.
     // not while you are watching another channel in this tab: the reload would cut into it (it waits until the tab is hidden)
-    if (live.updateWaiting && !live.job && !S.pendingNav && !(S.borrowed && !nativeHidden())) { live.updateWaiting = false; log('update-reload', {}); await flush(); location.reload(); return; }
+    if (live.updateWaiting && !live.job && !S.pendingNav && !(S.borrowed && !nativeHidden())) { live.updateWaiting = false; log('update-reload', {}); await selfNav(null, 'update'); return; }
     const path = location.pathname;
     // ---- parked on the inventory page ----
     if (S.parked) {
       const wake = async why => {
         S.parked = false; S.pendingNav = { to: S.channel, at: now(), reason: 'wake' }; await saveState();
         notify(t('有新的掉寶，回去挖：' + S.channel, 'New drops available, back to mining: ' + S.channel)); log('wake', { why }); await flush();
-        if (channelFromUrl() !== S.channel) location.assign('/' + S.channel);
+        if (channelFromUrl() !== S.channel) await selfNav('/' + S.channel, 'wake');
       };
       // We only ever take a parked tab to the inventory. Anywhere else = the user took it
       // ("borrowed", 2026-11-26 18:27: sent back twice): no redirect, no pausing, our mute off. Watching goes on
@@ -1129,7 +1182,7 @@ function BODY(BOOT) {
         if (!S.borrowed) { S.borrowed = now(); await saveState(); log('borrowed', { path: path.slice(0, 40) }); await tabMute(false, 'borrowed'); notify(t('你在挖寶分頁看別的：看守照常。清單上的遊戲有掉寶時，這個分頁在背景就會換過去挖；你正在看時會先通知你', 'You are watching something else in the mining tab: watching continues. When a Watch list game has drops, this tab switches to it if it is in the background, or notifies you first if you are viewing it')); }
       } else {
         if (S.borrowed) { log('borrow-end', { mins: Math.round((now() - S.borrowed) / MIN) }); S.borrowed = 0; await saveState(); await tabMute(true, 'borrow-end'); }
-        if (!path.startsWith('/drops/inventory')) { location.assign('/drops/inventory'); return; }
+        if (!path.startsWith('/drops/inventory')) { await selfNav('/drops/inventory', 'park-drops'); return; }
         playGuard();
       }
       const retry = S.watchRetry && now() - (S.parkCheckAt || 0) >= 3 * MIN && (!S.borrowed || nativeHidden()); // a switch was held back (hop limits, or the user watching this tab in front)
@@ -1150,10 +1203,13 @@ function BODY(BOOT) {
         const b = $$('button').find(x => /立即[領领]取|Claim Now/i.test(x.textContent || '') && !x.disabled);
         if (!b) break; b.click(); log('claim-click-fallback', {}); await sleep(5000);
       }
-      S.fallbackClaim = false; await saveState(); location.assign('/' + (S.channel || '')); return;
+      S.fallbackClaim = false; await saveState(); await selfNav('/' + (S.channel || ''), 'fallback-return'); return;
     }
     const login = channelFromUrl();
     if (!login) { log('miner-off-channel', { path }); return; }
+    // booted on a page without hooks, then moved to a channel inside the page: no channel data would ever come (after 3 min
+    // "unknown-timeout" stopped mining or hopped). A reload here starts on the channel with the hooks (3 per hour at most)
+    if (!hooked) { log('no-hooks-on-channel', { login }); return reloadLimited('no-hooks'); }
     if (live.urlLogin !== login) { live.urlLogin = login; live.urlAt = now(); live.streamDownAt = 0; live.vidT = -1; live.vidTAt = 0; live.lastProg = 0; live.pausedTicks = 0; }
     // ---- channel changed? ----
     if (login !== S.channel) {
@@ -1287,7 +1343,7 @@ function BODY(BOOT) {
     if (!v.ok) { if ((v.why === 'page' || v.why === 'no-watch') && live.takeSkip !== location.pathname) { live.takeSkip = location.pathname; log('takeover-skip', { why: v.why, path: location.pathname.slice(0, 60), hbAgo: l ? t0 - l.hb : null }); } return; }
     // this tab becomes the watcher, so it must run the current body: reload when a newer one is stored (2026-11-26 15:17:
     // a reloaded tab started the previous body, and passive tabs never picked up updates)
-    if (live.bootLatest) { const ver = await GM.version().catch(() => null); if (ver && ver.latest && ver.latest !== live.bootLatest && ver.latest !== VERSION) { log('passive-update-reload', { v: ver.latest }); await flush(); location.reload(); return; } }
+    if (live.bootLatest) { const ver = await GM.version().catch(() => null); if (ver && ver.latest && ver.latest !== live.bootLatest && ver.latest !== VERSION) { log('passive-update-reload', { v: ver.latest }); await selfNav(null, 'passive-update'); return; } }
     // two background tabs may try at once: startMining's takeLock keeps only the last writer, and a loser that still
     // started finds the other token at its next heartbeat or boot and turns passive
     log(v.why === 'auto-watch' ? 'auto-watch' : 'takeover', { why: v.why, path: location.pathname.slice(0, 60), from: st && st.tab, hbAgo: l ? t0 - l.hb : null });
@@ -1429,22 +1485,24 @@ function BODY(BOOT) {
       const l = await GM.get('tdk.lock', null);
       const fresh = l && now() - l.hb < 3 * MIN;
       const hb0 = l ? l.hb : 0; // before a takeover refreshes it: how long this tab was gone
-      if (hint && l && l.token === hint && S.mining) {
-        if (l.tab === tabId) miner = true;
-        else if (!fresh) { l.tab = tabId; l.hb = now(); await GM.set('tdk.lock', l); S.tab = tabId; await saveState(); miner = true; log('takeover', { reason: 'restored-tab' }); }
-        else if (navAt && now() - navAt < 30000) { const old = l.tab; l.tab = tabId; l.hb = now(); await GM.set('tdk.lock', l); S.tab = tabId; await saveState(); miner = true; log('tab-id-changed', { old, navAgo: now() - navAt, discarded: !!document.wasDiscarded }); }
-        else { log('duplicate', { navAgo: navAt ? now() - navAt : null }); await setHint(null); }
-      } else if (hint) { await setHint(null); }
+      const role = bootRole(hint, l, tabId, !!S.mining, navAt ? now() - navAt : null, now());
+      if (role === 'miner') miner = true;
+      else if (role === 'restored-tab') { log('takeover', { reason: 'restored-tab' }); l.tab = tabId; l.hb = now(); await GM.set('tdk.lock', l); S.tab = tabId; await saveState(); miner = true; }
+      else if (role === 'tab-id-changed') { const old = l.tab; log('tab-id-changed', { old, navAgo: now() - navAt, discarded: !!document.wasDiscarded }); l.tab = tabId; l.hb = now(); await GM.set('tdk.lock', l); S.tab = tabId; await saveState(); miner = true; }
+      else if (role === 'own-lock') { log('lock-own', { hint: !!hint, stateToken: S.token === l.token }); S.token = l.token; S.tab = tabId; await saveState(); await setHint(l.token); miner = true; }
+      else if (role === 'duplicate') { log('duplicate', { navAgo: navAt ? now() - navAt : null }); await setHint(null); }
+      else if (role === 'drop-hint') { await setHint(null); }
       // only shortly after the old tab went quiet (review 2026-11-25). Later than 30 min, a tab in the background takes the
       // job in passiveTick (takeover, 2026-12-12) unless the user stopped it
       else if (S.mining && l && !fresh && now() - l.hb < 30 * MIN && (channelFromUrl() === S.channel || location.pathname.startsWith('/drops/inventory'))) {
         // Edge restart lost sessionStorage: same channel, lock expired -> take over (hooks after reload)
         const token = S.token || now().toString(36);
-        if (await takeLock(token)) { S.token = token; S.tab = tabId; await saveState(); await setHint(token); log('takeover', { reason: 'lock-expired' }); await flush(); location.reload(); return; }
+        if (await takeLock(token)) { S.token = token; S.tab = tabId; await saveState(); await setHint(token); log('takeover', { reason: 'lock-expired' }); if (await selfNav(null, 'lock-expired')) return; }
       }
       // why this tab did or did not become the miner (2026-11-26 14:16: a discarded mining tab came back as passive; cause unknown)
-      const why = { hint: !!hint, lock: !!l, tokenOk: !!(l && hint && l.token === hint), sameTab: !!(l && l.tab === tabId), hbAgo: l ? now() - l.hb : null, mining: !!S.mining };
+      const why = { as: role, hint: !!hint, lock: !!l, tokenOk: !!(l && hint && l.token === hint), sameTab: !!(l && l.tab === tabId), hbAgo: l ? now() - l.hb : null, mining: !!S.mining };
       log('boot', Object.assign({ miner, hooked, url: location.pathname.slice(0, 60), lv: BOOT.lv, hidden: nativeHidden(), parked: !!S.parked, discarded: !!document.wasDiscarded, act: !!(navigator.userActivation && navigator.userActivation.hasBeenActive) }, why));
+      await flush(); // who this tab is, and any lock change above, must reach the log even if the page goes away next
       // discarded twice on 2026-11-26 (13:53-14:16, 16:10-17:08) while parked; nothing runs until the user opens the tab
       if (document.wasDiscarded && miner && hb0 && now() - hb0 > 3 * MIN) { log('discard-recovered', { goneFor: now() - hb0 }); notify(t('異常：挖寶分頁被 Edge 丟棄了約 ' + Math.round((now() - hb0) / MIN) + ' 分鐘，這段時間沒有挖寶也沒有檢查看守清單；已經接回來了', 'Problem: the mining tab was discarded by Edge for about ' + Math.round((now() - hb0) / MIN) + ' min, with no mining or Watch list checks during that time; it has been reconnected'), 'discarded'); }
       if (document.wasDiscarded && !miner && S.mining && l && l.tab === tabId) notify(t('異常：挖寶分頁被 Edge 丟棄後沒有接回來，請在這個分頁從選單按「在這個分頁開始挖寶」', 'Problem: the mining tab was discarded by Edge and not reconnected. In this tab, open the menu and choose "Start mining in this tab"'), 'discarded');
@@ -1489,7 +1547,13 @@ function BODY(BOOT) {
       GM.version().then(v => { live.bootLatest = v && v.latest; }).catch(() => {});
       await setupMenu().catch(e => logErr('menu', e));
       refreshMenu().catch(e => logErr('menu-refresh', e));
-      if (miner && !hooked) { log('miner-without-hooks', {}); await flush(); location.reload(); return; }
+      // the hooks go in only at document start on a hook page. A reload helps only if the URL became one during boot; on any
+      // other page (the user opened a category, the home page... in the mining tab, then pressed F5) the miner runs without
+      // them: parked, the tick treats it as a borrowed tab, and our own next page change (wake, hop, park) loads a hook page
+      if (miner && !hooked) {
+        if (hookReload(miner, hooked, location.pathname, channelFromUrl())) { log('miner-without-hooks', {}); if (await selfNav(null, 'no-hooks')) return; }
+        else log('miner-no-hooks-page', { path: location.pathname.slice(0, 60), parked: !!S.parked });
+      }
       // keep Edge from freezing the hidden mining tab (2026-11-25 experiment: a silent background tab froze after ~14 min,
       // one holding a Web Lock kept running 37+ min); the lock is never released while this page lives
       if (miner && navigator.locks) { const name = 'tdk-awake-' + tabId + '-' + now(); navigator.locks.request(name, () => { log('awake-lock', { name }); return new Promise(() => {}); }).catch(e => logErr('awake-lock', e)); }

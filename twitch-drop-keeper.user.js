@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Drop Keeper
 // @namespace    twitch-drop-keeper
-// @version      1.1.1
+// @version      1.1.2
 // @description  Keeps one Twitch tab mining drops in the background: claims them, switches channels when a stream ends or stalls, watches a list of games for new drop campaigns.
 // @match        https://www.twitch.tv/*
 // @match        https://twitch.tv/*
@@ -35,7 +35,7 @@
   const TOP = window === window.top;
   // Twitch's own iframes: do nothing. Only our hidden work iframes (window.name tdk-*) get the body.
   if (!TOP && !/^tdk-/.test(window.name || '')) return;
-  const V = '1.1.1';
+  const V = '1.1.2';
 
   // ---- bridge ----
   const EV = 'tdk' + Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
@@ -655,6 +655,24 @@ function BODY(BOOT) {
     const list = (inv && inv.data && inv.data.currentUser && inv.data.currentUser.inventory && inv.data.currentUser.inventory.dropCampaignsInProgress) || [];
     return list;
   }
+  // >>> parkwake
+  // "drops left to mine" for a game in the inventory's campaigns in progress: a drop not claimed, still short of its minutes,
+  // in a campaign and drop that have not ended (plan 4.2: daily reset / new campaign started). Earned but unclaimed drops are
+  // not counted: the park-check scan claims them. The old test (any unclaimed drop) also counted those and ended campaigns.
+  function dropsLeft(camps, gameId, at) {
+    const notEnded = x => !(x && x.endAt && Date.parse(x.endAt) <= at);
+    return (camps || []).some(c => c && c.game && c.game.id === gameId && notEnded(c) &&
+      (c.timeBasedDrops || []).some(d => d && d.self && !d.self.isClaimed && notEnded(d) && (d.self.currentMinutesWatched || 0) < (d.requiredMinutesWatched || 0)));
+  }
+  // parked, drops left: go back only when the directory shows somewhere to mine (2026-12-13 00:17-14:17: 15 hourly trips to
+  // an offline channel). list null (directory unreadable) keeps the old behaviour: wake. cands = pickCands of the list, the
+  // channels hop would accept (allow lists, failed channels), plus the channel we mined if it is among them
+  function parkWake(left, list, cands) {
+    if (!left) return { wake: false, why: 'nothing-left' };
+    if (list == null) return { wake: true, why: 'dir-unknown' };
+    return cands.length ? { wake: true, why: 'streams' } : { wake: false, why: 'no-streams' };
+  }
+  // <<< parkwake
   function claimable(inv) {
     return targetCampaigns(inv).some(c => (c.timeBasedDrops || []).some(t => t.self && !t.self.isClaimed && t.self.dropInstanceID && t.self.currentMinutesWatched >= t.requiredMinutesWatched));
   }
@@ -1189,10 +1207,17 @@ function BODY(BOOT) {
       if (retry || now() - (S.parkCheckAt || 0) >= (dv('devParkEvery') || WATCH_PARKED)) {
         S.parkCheckAt = now(); await saveState();
         await scan('park-check');
-        // inventory shows an unclaimed drop of the last game (daily reset / new campaign already started), if it is still listed
-        if (S.gameId && watchRank(S.gameId) < Infinity && !unlinkedOnly(S.gameId) && targetCampaigns(live.inv).some(c => c.game && c.game.id === S.gameId && (c.timeBasedDrops || []).some(t => t.self && !t.self.isClaimed))) { if (await mayTakeTab(S.gameName)) return wake('inventory'); return; }
-        // a list game whose inventory shows unclaimed drops is not "done" any more
-        if (S.watchDone) Object.keys(S.watchDone).forEach(id => { if (targetCampaigns(live.inv).some(c => c.game && c.game.id === id && (c.timeBasedDrops || []).some(t => t.self && !t.self.isClaimed))) delete S.watchDone[id]; });
+        // inventory shows drops left for the last game (daily reset / new campaign already started), if it is still listed,
+        // and the directory has a stream to mine them on (parkWake); otherwise no trip and no message, the watch check runs
+        const left = !!S.gameId && watchRank(S.gameId) < Infinity && !unlinkedOnly(S.gameId) && dropsLeft(targetCampaigns(live.inv), S.gameId, now());
+        if (left) {
+          const d = S.slug ? await dirStreams({ id: S.gameId, slug: S.slug }) : { list: null };
+          const pw = parkWake(left, d.list, d.list ? pickCands(S.gameId, d.list) : []);
+          log('wake-check', { why: pw.why, n: d.list ? d.list.length : null, here: !!(d.list && d.list.some(c => c.login === S.channel)) });
+          if (pw.wake) { if (await mayTakeTab(S.gameName)) return wake('inventory'); return; }
+        }
+        // a list game whose inventory shows drops left is not "done" any more
+        if (S.watchDone) Object.keys(S.watchDone).forEach(id => { if (dropsLeft(targetCampaigns(live.inv), id, now())) delete S.watchDone[id]; });
         await watchCheck();
       }
       return;
